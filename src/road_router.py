@@ -6,7 +6,7 @@ import os
 import random
 import sys
 
-from utils.auxiliary_util import haversine_distance
+from utils.auxiliary_util import haversine_distance, TRACK_POINT_DECIMAL_PLACES
 
 _GRAPH_CACHE = {}
 _REPEAT_PENALTY = 4.0
@@ -58,8 +58,11 @@ def _nearest_node(graph, lat, lon):
     return best
 
 
-def generate_road_route(start_lat, start_lon, target_distance_m, rng=None, graph=None):
-    """返回沿路网随机游走、总长等于 target_distance_m 的折线 [(lat, lon), ...];无路网返回 None。"""
+def generate_road_route(start_lat, start_lon, target_distance_m, rng=None, graph=None, start_edge=None):
+    """返回沿路网随机游走、总长等于 target_distance_m 的折线 [(lat, lon), ...];无路网返回 None。
+
+    start_edge=(a, b) 时起点位于该边上,首步随机走向 a 或 b,且不会立刻掉头穿过起点边。
+    """
     if graph is None:
         graph = load_campus_graph()
     if graph is None:
@@ -69,7 +72,12 @@ def generate_road_route(start_lat, start_lon, target_distance_m, rng=None, graph
 
     poly = [(start_lat, start_lon)]
     total = 0.0
-    cur = _nearest_node(graph, start_lat, start_lon)
+    prev = None
+    if start_edge is not None:
+        a0, b0 = start_edge
+        cur, prev = (a0, b0) if rng.random() < 0.5 else (b0, a0)
+    else:
+        cur = _nearest_node(graph, start_lat, start_lon)
     first = nodes[cur]
     seg = haversine_distance(start_lat, start_lon, first[0], first[1])
     if seg > 0:
@@ -81,7 +89,6 @@ def generate_road_route(start_lat, start_lon, target_distance_m, rng=None, graph
         total = seg
 
     uses = {}
-    prev = None
     while total < target_distance_m:
         options = adj[cur]
         if not options:
@@ -121,3 +128,79 @@ def point_at_distance(polyline, cumdist, d):
     f = (d - cumdist[i]) / seg if seg > 0 else 0.0
     a, b = polyline[i], polyline[i + 1]
     return (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+
+
+def _edge_table(graph):
+    tab = graph.get("_edges")
+    if tab is None:
+        edges, cum, acc = [], [], 0.0
+        for a, nb in enumerate(graph["adj"]):
+            for b, d in nb:
+                if a < b:
+                    edges.append((a, b, d))
+                    acc += d
+                    cum.append(acc)
+        tab = graph["_edges"] = (edges, cum)
+    return tab
+
+
+def random_start(graph, rng=None):
+    """按边长加权随机选边,再在边上均匀取点,返回 (lat, lon, a, b)。"""
+    rng = rng or random
+    edges, cum = _edge_table(graph)
+    k = min(bisect.bisect_right(cum, rng.random() * cum[-1]), len(edges) - 1)
+    a, b, _ = edges[k]
+    t = rng.random()
+    (la, lo), (lb, ob) = graph["nodes"][a], graph["nodes"][b]
+    return (la + t * (lb - la), lo + t * (ob - lo), a, b)
+
+
+def _round_pt(p, places=TRACK_POINT_DECIMAL_PLACES):
+    return (float(f"{p[0]:.{places}f}"), float(f"{p[1]:.{places}f}"))
+
+
+def _hav(p, q):
+    return haversine_distance(p[0], p[1], q[0], q[1])
+
+
+def sample_by_chord(polyline, n_steps, total_distance, step_weights=None, bias_m=0.3):
+    """沿折线取 n_steps+1 个(已四舍五入)点,使相邻点的直线(haversine)距离之和为 total_distance(+bias_m)。
+
+    每步按剩余距离自校正,步长与 step_weights(默认等权,通常为各步时间)成比例。
+    返回 (points, complete);折线走完仍不足时 complete=False,points 只含已取到的点。
+    """
+    weights = list(step_weights) if step_weights is not None else [1.0] * n_steps
+    target = total_distance + bias_m
+    cur = _round_pt(polyline[0])
+    pts = [cur]
+    counted = 0.0
+    remaining_w = float(sum(weights))
+    i, pos = 0, polyline[0]
+    for w in weights:
+        step = max(0.0, (target - counted) * w / remaining_w) if remaining_w > 0 else 0.0
+        remaining_w -= w
+        found = None
+        if step > 0:
+            a = pos
+            for j in range(i + 1, len(polyline)):
+                b = polyline[j]
+                if _hav(cur, b) >= step:
+                    lo, hi = 0.0, 1.0
+                    for _ in range(40):
+                        mid = (lo + hi) / 2
+                        q = (a[0] + mid * (b[0] - a[0]), a[1] + mid * (b[1] - a[1]))
+                        if _hav(cur, q) < step:
+                            lo = mid
+                        else:
+                            hi = mid
+                    found = (j - 1, (a[0] + hi * (b[0] - a[0]), a[1] + hi * (b[1] - a[1])))
+                    break
+                a = b
+            if found is None:
+                return pts, False
+            i, pos = found
+        nxt = _round_pt(pos)
+        counted += _hav(cur, nxt)
+        pts.append(nxt)
+        cur = nxt
+    return pts, True

@@ -60,6 +60,24 @@ class RoadRouterTests(unittest.TestCase):
             if a == c:
                 self.assertEqual(len(self.graph["adj"][b]), 1)
 
+    def test_random_start_on_edge(self):
+        g = self.graph
+        seen = []
+        for seed in (1, 2):
+            lat, lon, a, b = road_router.random_start(g, rng=random.Random(seed))
+            self.assertLess(_dist_to_segment((lat, lon), g["nodes"][a], g["nodes"][b]), 1.0)
+            seen.append((lat, lon))
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_start_edge_first_move(self):
+        g = self.graph
+        for seed in range(10):
+            rng = random.Random(seed)
+            lat, lon, a, b = road_router.random_start(g, rng=rng)
+            r = road_router.generate_road_route(lat, lon, 2000, rng=rng, graph=g, start_edge=(a, b))
+            self.assertIn(r[1], (g["nodes"][a], g["nodes"][b]))
+            self.assertAlmostEqual(_route_len(r), 2000, delta=1.0)
+
     def test_missing_asset_returns_none(self):
         self.assertIsNone(road_router.load_campus_graph("no/such/file.json"))
 
@@ -101,6 +119,73 @@ class PayloadTests(unittest.TestCase):
             d = haversine_distance(a["latitude"], a["longitude"], b["latitude"], b["longitude"])
             self.assertLessEqual(d, speed * 3 + 0.5)
         self.assertGreater(len({p["latitude"] for p in pts}), 1)
+
+
+class DistancePaceTests(unittest.TestCase):
+    CFG = {"INTERVAL_SECONDS": 3, "USER_ID": "u", "START_TIME_EPOCH_MS": 1_700_000_000_000}
+
+    def _gen(self, app, missing=False):
+        patches = [
+            patch.object(data_generator, "load_config", return_value=app),
+            patch.object(data_generator, "log_output"),
+        ]
+        if missing:
+            patches.append(patch.object(road_router, "_default_graph_path", return_value="no/such.json"))
+        for p in patches:
+            p.start()
+        try:
+            body, dist, _ = data_generator.generate_running_data_payload(self.CFG, [], {})
+        finally:
+            for p in patches:
+                p.stop()
+        return body[0]["tracks"], dist
+
+    def _check(self, tracks, D, P, msg=""):
+        total = sum(t["distance"] for t in tracks)
+        self.assertGreaterEqual(total, D, msg)
+        self.assertLessEqual(total, D + 1, msg)
+        for t0, t1 in zip(tracks, tracks[1:]):
+            self.assertIs(t0["points"][-1], t1["points"][0], msg)
+        pts = [p for i, t in enumerate(tracks) for p in (t["points"] if i == 0 else t["points"][1:])]
+        vmax = 1000 / (P * 60) + 0.01
+        for a, b in zip(pts, pts[1:]):
+            d = haversine_distance(a["latLng"]["latitude"], a["latLng"]["longitude"],
+                                   b["latLng"]["latitude"], b["latLng"]["longitude"])
+            self.assertLessEqual(d / ((b["locatetime"] - a["locatetime"]) / 1000), vmax, msg)
+        for t in tracks:
+            if len(t["points"]) >= 5:
+                pace = t["duration"] / (t["distance"] / 1000) / 60
+                self.assertAlmostEqual(pace / P, 1.0, delta=0.02, msg=msg)
+        secs = (pts[-1]["locatetime"] - pts[0]["locatetime"]) / 1000
+        self.assertAlmostEqual(secs / (total / 1000) / 60 / P, 1.0, delta=0.01, msg=msg)
+
+    def test_exact_distance_and_pace(self):
+        combos = [(1000, 3.0), (5500, 4.0), (5000, 9.0), (2345, 5.5)]
+        for mode in ("road_random", "road_fixed", "straight"):
+            for D, P in combos:
+                for seed in range(20):
+                    random.seed(seed)
+                    app = {"沿道路跑步": mode != "straight", "起点随机": mode == "road_random",
+                           "每日距离_米": D, "配速_分钟每公里": P, "GPS采样间隔_秒": 3,
+                           "起点纬度": START[0], "起点经度": START[1]}
+                    tracks, _ = self._gen(app, missing=(mode == "straight"))
+                    self._check(tracks, D, P, f"{mode} D={D} P={P} seed={seed}")
+
+    def test_random_params(self):
+        for seed in range(30):
+            random.seed(seed)
+            app = {"沿道路跑步": True, "起点随机": True, "参数随机": True,
+                   "距离最小_米": 1000, "距离最大_米": 1200,
+                   "配速最小_分钟每公里": 3.0, "配速最大_分钟每公里": 9.0,
+                   "GPS采样间隔_秒": 3, "起点纬度": START[0], "起点经度": START[1]}
+            tracks, dist = self._gen(app)
+            self.assertGreaterEqual(dist, 1000)
+            self.assertLessEqual(dist, 1201)
+            pts = [p for t in tracks for p in t["points"]]
+            secs = (pts[-1]["locatetime"] - pts[0]["locatetime"]) / 1000
+            pace = secs / (dist / 1000) / 60
+            self.assertGreaterEqual(pace, 3.0 * 0.99)
+            self.assertLessEqual(pace, 9.0 * 1.01)
 
 
 if __name__ == "__main__":

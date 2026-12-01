@@ -673,9 +673,10 @@ class SportsUploaderUI(QWidget):
     def _auto_save_config(self):
         """静默自动保存配置到 config.json（不弹出提示框）"""
         import json
-        from src.config import get_config_path
+        from src.config import get_config_path, load_config
         
         try:
+            old_cfg = load_config()
             # 解析指定日期列表
             dates_text = self.dates_input.text().strip()
             dates_list = []
@@ -700,11 +701,12 @@ class SportsUploaderUI(QWidget):
                 "固定跑步时间_分": self.fixed_min_spin.value(),
                 "随机时间范围_开始时": self.rand_start_spin.value(),
                 "随机时间范围_结束时": self.rand_end_spin.value(),
-                "沿道路跑步": True,
-                "起点纬度": 31.031599,
-                "起点经度": 121.442938,
-                "终点纬度": 31.0264,
-                "终点经度": 121.4551
+                "沿道路跑步": old_cfg.get("沿道路跑步", True),
+                "起点随机": old_cfg.get("起点随机", True),
+                "起点纬度": old_cfg.get("起点纬度", 31.031599),
+                "起点经度": old_cfg.get("起点经度", 121.442938),
+                "终点纬度": old_cfg.get("终点纬度", 31.0264),
+                "终点经度": old_cfg.get("终点经度", 121.4551)
             }
             
             config_path = get_config_path()
