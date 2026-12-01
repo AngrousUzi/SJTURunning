@@ -3,7 +3,7 @@ import os
 import shutil
 import sys
 
-global_version = "2.2.0"
+global_version = "2.2.1"
 
 APP_NAME = "SJTURunning"
 
